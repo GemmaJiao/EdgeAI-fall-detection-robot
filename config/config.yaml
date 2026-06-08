@@ -1,0 +1,174 @@
+﻿
+
+camera:
+  source: "/camera/rgb/image_raw"
+  
+  depth_source: "/camera/depth/image_raw"
+  
+  fps: 20
+  
+  resolution: [640, 480]
+  
+  format: "rgb8"
+
+models:
+  person_detector:
+    model_type: "movenet_lightning"
+    path: "./models/movenet_lightning_int8.tflite"
+    format: "tflite"
+    device: "cpu"
+    confidence_threshold: 0.5
+
+  fall_detector:
+    path: "./models/cnn_bilstm_fall_int8.onnx"
+    format: "onnx"
+    device: "cpu"
+    confidence_threshold: 0.70
+    smoothing_factor: 0.6
+    target_len: 30
+    inference_stride: 5
+
+tracking:
+  max_tracking_distance: 100
+  
+  min_confidence: 0.5
+  
+  tracking_frames_buffer: 30
+  
+  loss_tolerance_frames: 30
+
+  motion_gate:
+    motion_threshold: 0.015
+    min_moving_frames: 2
+    max_static_frames: 8
+    min_keypoint_confidence: 0.25
+    min_valid_keypoints: 5
+
+close_recovery:
+  too_close_distance: 1.5
+  recovery_duration: 0.8
+  retreat_speed: -0.35
+  upper_min_visible: 4
+  bbox_area_ratio: 0.65
+
+distance_control:
+  target_distance: 2.0
+  
+  distance_tolerance: 0.3
+  
+  max_forward_speed: 0.5
+  
+  max_rotation_speed: 0.5
+  
+  angular_control:
+    kp: 0.01
+    kd: 0.005
+  
+  distance_control:
+    kp: 0.3
+    ki: 0.02
+    kd: 0.1
+
+fall_detection:
+  confidence_threshold: 0.7
+  
+  temporal_window: 10
+  
+  smoothing_factor: 0.7
+  
+  height_change_threshold: 0.5
+
+alert:
+  channels:
+    - type: "buzzer"
+      gpio_pin: 17
+      active_high: false
+      duration: 3.0
+      interval: 0.5
+    
+    - type: "led"
+      gpio_pin: 27
+      duration: 3.0
+      interval: 0.3
+    
+    - type: "voice"
+      message: "Fall detected. Please check immediately."
+      language: "en"
+    
+    - type: "network"
+      mode: "broadcast"
+      broadcast_ip: "255.255.255.255"
+      target_ips: []
+      port: 5000
+      protocol: "udp"
+      repeat_count: 3
+      repeat_interval: 0.2
+  
+  log_file: "./logs/alerts.log"
+  
+  alert_history_retention: 86400
+
+ros:
+  node_name: "edge_ai_main"
+  
+  camera_topic: "/camera/rgb/image_raw"
+  
+  depth_topic: "/camera/depth/image_raw"
+  
+  cmd_vel_topic: "/cmd_vel"
+  
+  publish_rate: 30
+  
+  queue_size: 1
+
+distance_estimation:
+  method: "depth_camera"
+
+  depth_encoding: "16UC1"
+
+  depth_roi_ratio: 0.5
+
+  depth_percentile: 20
+
+  depth_min_mm: 300
+  depth_max_mm: 8000
+
+  depth_smooth_window: 5
+
+  focal_length: 570
+  reference_height_meters: 1.7
+  baseline: 0.12
+
+performance:
+  use_gpu: false
+
+  inference_precision: "int8"
+
+  image_scale: 0.5
+
+  frame_skip: 2
+
+  num_threads: 4
+
+  max_memory_mb: 300
+
+logging:
+  level: "INFO"
+  
+  log_file: "./logs/edge_ai.log"
+  
+  max_size_mb: 50
+  
+  backup_count: 5
+  
+  console_output: true
+
+debug:
+  show_visualization: true
+  
+  save_debug_images: false
+  debug_images_dir: "./debug_images"
+  
+  verbose_performance: false
+  
+  performance_sample_interval: 5.0

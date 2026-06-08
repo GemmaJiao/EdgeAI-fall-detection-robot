@@ -1,0 +1,5 @@
+Model,Checkpoint,Params,Size_MB,Latency_ms,Val_F1,Test_F1
+CNN-only,cnn_only_default_fall_best.pth,"26,754",0.3242,1.9341,0.8959,0.7608
+LSTM-only,lstm_default_fall_best.pth,"613,826",7.0481,2.2664,0.8810,0.7477
+CNN + BiLSTM,cnn_bilstm_default_fall_best.pth,"632,834",7.2724,3.3669,0.9417,0.8383
+Transformer,transformer_default_fall_best.pth,"280,002",3.2574,3.7573,0.9511,0.8453

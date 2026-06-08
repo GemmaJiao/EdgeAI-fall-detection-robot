@@ -1,0 +1,38 @@
+{
+  "model_name": "CNN-BiLSTM Fall Detector",
+  "architecture": "CNN + BiLSTM",
+  "input_format": "keypoint_sequence",
+  "input_shape": [
+    1,
+    30,
+    51
+  ],
+  "input_name": "keypoints",
+  "output_name": "logits",
+  "output_shape": [
+    1,
+    2
+  ],
+  "classes": {
+    "0": "正常",
+    "1": "摔倒"
+  },
+  "val_f1": 0.9417,
+  "variant": "default",
+  "target_len": 30,
+  "preprocessing": {
+    "normalize": "hip_center + torso_scale",
+    "smooth": "savgol_filter(window=5, poly=2)",
+    "conf_threshold": 0.3
+  },
+  "inference": {
+    "confidence_threshold": 0.7,
+    "smoothing_factor": 0.6,
+    "sliding_window_stride": 5
+  },
+  "quantization": {
+    "type": "dynamic_int8",
+    "tool": "onnxruntime.quantization.quantize_dynamic",
+    "accuracy_loss": "< 1%"
+  }
+}

@@ -1,0 +1,523 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+\title{Edge AI Fall Detection and Person-Following Robot on ROSMASTER R2}
+
+\author{
+\IEEEauthorblockN{Luyao Jiao}
+\IEEEauthorblockA{\textit{Wenzhou-Kean University}\\
+Wenzhou, China}
+\and
+\IEEEauthorblockN{Jinglin Xie}
+\IEEEauthorblockA{\textit{Wenzhou-Kean University}\\
+Wenzhou, China}
+}
+
+\maketitle
+
+\begin{abstract}
+This paper presents an edge AI robotic system for indoor assisted-care scenarios. The system is implemented on a ROSMASTER R2 mobile robot equipped with a Raspberry Pi 4B, ROS1, an Astra Pro+ RGB-D camera, and an A1 LiDAR. The robot integrates human pose estimation, motion-gated target tracking, 2 m person-following control, keypoint-sequence fall detection, LiDAR-based safety arbitration, and multi-channel emergency alerts. Human pose extraction is performed with TensorFlow MoveNet SinglePose Lightning in the INT8 TensorFlow Lite format. The fall detection model uses the extracted MoveNet keypoints and a lightweight CNN + BiLSTM sequence classifier deployed as an INT8 ONNX model. Runtime evaluation on the Raspberry Pi Linux/ROS platform shows that, with \texttt{inference\_stride=3}, the system performs fall inference approximately every 0.49 s during stable tracking, while most complete fall-detection calls remain within 15 ms to 40 ms. The results indicate that the proposed system is suitable for demonstration and staged field testing, with future work focused on pose continuity, target recovery, and long-duration reliability.
+
+\end{abstract}
+
+\begin{IEEEkeywords}
+Edge AI, fall detection, person following, ROS, Raspberry Pi 4B, TensorFlow MoveNet, CNN-BiLSTM
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Falls are a major safety risk in home-care and elderly-care environments, especially when older adults live alone or when caregivers cannot continuously monitor every room. Vision-based fall detection can provide timely assistance, but conventional camera-only systems are often fixed in one place and may fail when the person moves outside the camera view. A mobile robot can reduce this limitation by following the target person and keeping the body inside the sensing range. However, such a robot must also satisfy strict constraints: it must run with limited onboard compute, avoid unsafe motion near obstacles, preserve privacy by avoiding cloud inference, and issue emergency alerts even when Internet access is unavailable.
+
+This paper presents an edge AI fall-detection and person-following robot built on the ROSMASTER R2 platform. The system uses a Raspberry Pi 4B as the onboard processor, an Astra Pro+ RGB-D camera for human pose and distance perception, and an A1 LiDAR for safety arbitration. Human pose is estimated by TensorFlow MoveNet SinglePose Lightning in the INT8 TensorFlow Lite format. The resulting 17-keypoint skeleton sequence is then classified by a lightweight CNN + BiLSTM model for fall detection. The robot also performs RGB-D person following at an approximate distance of 2 m and triggers local/LAN alerts when a fall is detected.
+
+The main contributions of this work are as follows. First, an integrated ROS-based edge AI pipeline is designed for mobile fall detection and person following. Second, TensorFlow MoveNet keypoints are used as compact intermediate representations, reducing the fall detector input from raw images to low-dimensional skeleton sequences. Third, several temporal models and deployment formats are compared, including CNN + BiLSTM, Transformer, CNN-only, LSTM-only, ONNX FP32, ONNX INT8, ONNX FP16, and TorchScript dynamic INT8. Finally, runtime measurements on the Raspberry Pi platform are reported to evaluate near-real-time fall inference under the deployed configuration.
+
+\section{Related Work}
+
+Fall detection has been studied using wearable sensors, fixed cameras, depth cameras, and skeleton-based action recognition. Mubashir et al.~\cite{fall_survey} summarize representative fall-detection principles and highlight the trade-off between wearable sensing, environmental sensing, and vision-based monitoring. Wearable approaches can provide strong motion signals but require users to remember and tolerate body-mounted devices. Vision-based methods avoid this requirement and can observe body posture directly, but fixed cameras suffer from limited coverage and viewpoint dependency.
+
+Recent pose-estimation models make skeleton-based fall detection attractive for edge deployment. Instead of classifying raw RGB images, a pose estimator first extracts body keypoints, and a temporal classifier then models the evolution of the skeleton. CNN-BiLSTM-style temporal models have also been used in fall detection and human activity recognition because convolutional layers can extract local motion patterns while bidirectional recurrent layers model temporal context~\cite{cnn_bilstm_fall}. This motivates the CNN + BiLSTM sequence classifier used in this work. MoveNet is particularly suitable for this project because its SinglePose Lightning variant is designed for fast single-person pose estimation and has an INT8 TensorFlow Lite version suitable for Raspberry Pi-class devices~\cite{movenet}.
+
+Robotic fall-detection systems extend static vision systems by actively following the target person. ROS provides a practical middleware for integrating camera drivers, LiDAR drivers, mobile-base control, and AI modules~\cite{ros}. The ROS navigation literature also shows the value of modular perception, planning, and control pipelines for robust indoor mobile robots~\cite{office_marathon}. Nevertheless, deploying fall detection on a Raspberry Pi remains challenging because perception, tracking, fall inference, and safety control must share limited CPU resources. This work therefore focuses on lightweight pose-based inference, simple but robust following control, and export-format comparison for edge deployment.
+
+\section{Methodology and Models}
+
+\subsection{Hardware and Software Platform}
+
+Table~\ref{tab:platform} summarizes the hardware and software platform.
+
+\begin{table}[htbp]
+\caption{Hardware and software configuration.}\label{tab:platform}
+\centering
+\begin{tabular}{|p{0.33\linewidth}|p{0.55\linewidth}|}
+\hline
+\textbf{Component} & \textbf{Configuration}\\
+\hline
+Mobile platform & ROSMASTER R2\\
+\hline
+Main board & Raspberry Pi 4B\\
+\hline
+Middleware & ROS1 with ROS Melodic startup workflow\\
+\hline
+RGB-D sensor & Astra Pro+ RGB and depth streams\\
+\hline
+Safety sensor & A1 LiDAR\\
+\hline
+Pose model & TensorFlow MoveNet SinglePose Lightning, TFLite INT8\\
+\hline
+Fall model & CNN + BiLSTM keypoint-sequence classifier, ONNX INT8\\
+\hline
+Training GPU & NVIDIA GeForce RTX 3070 for fall-model training and offline comparison\\
+\hline
+\end{tabular}
+\end{table}
+
+The platform combines a low-power onboard processor for deployment and an RTX 3070 GPU for offline model training and comparison. This separation reflects the intended workflow: model development and export are performed on a desktop workstation, while final inference is executed on the Raspberry Pi.
+
+\subsection{Functional Requirements}
+
+The system is designed to: (1) detect a human body and extract 17 pose keypoints from RGB frames; (2) follow only an actively moving human skeleton; (3) maintain an approximately 2 m following distance using RGB-D perception; (4) detect fall events from temporal keypoint sequences; (5) trigger local and LAN-based alerts without Internet access; and (6) apply LiDAR-based safety arbitration before sending robot motion commands.
+
+\subsection{System Architecture}
+
+Fig.~\ref{fig:architecture} shows the ROS-aware architecture of the proposed robot. The architecture combines ROS startup processes, ROS topic flow, local AI perception, control logic, safety arbitration, and alert outputs. It emphasizes that the robot is a ROS-distributed system: camera, LiDAR, base bring-up, and the EdgeAI runtime are launched as separate runtime processes and exchange information through ROS topics.
+
+\begin{figure*}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    font=\small,
+    box/.style={draw, rounded corners=2mm, very thick, align=center, minimum width=34mm, minimum height=10mm, inner sep=4pt},
+    launch/.style={box, fill=blue!8, draw=blue!55!black},
+    topic/.style={box, fill=orange!13, draw=orange!70!black},
+    ai/.style={box, fill=green!10, draw=green!55!black},
+    ctrl/.style={box, fill=violet!10, draw=violet!55!black},
+    alert/.style={box, fill=red!9, draw=red!60!black},
+    outputbox/.style={box, fill=cyan!8, draw=cyan!60!black},
+    group/.style={draw, rounded corners=3mm, thick, inner sep=5mm},
+    arrow/.style={-{Latex[length=2.5mm]}, very thick},
+    softarrow/.style={-{Latex[length=2.2mm]}, thick, dashed, draw=gray!70}
+]
+
+% Column anchors keep the diagram on a clean grid and prevent node overlap.
+\node[launch] (roscore) at (0,3.6) {T1: ROS master\\\texttt{roscore}};
+\node[launch] (base) at (0,1.8) {T2: Mobile base\\\texttt{yahboomcar\_bringup}};
+\node[launch] (camera) at (0,0) {T3: Astra Pro+\\RGB-D streams};
+\node[launch] (lidar) at (0,-1.8) {T4: A1 LiDAR\\\texttt{rplidar\_ros}};
+\node[launch] (edge) at (0,-3.6) {T5: EdgeAI runtime\\AI + control + alerts};
+
+\node[topic] (rgb) at (4.5,1.4) {\texttt{/camera/rgb}\\RGB image};
+\node[topic] (depth) at (4.5,0) {\texttt{/camera/depth}\\Depth image};
+\node[topic] (scan) at (4.5,-1.4) {\texttt{/scan}\\LiDAR scan};
+\node[topic] (cmd) at (4.5,-3.2) {\texttt{/cmd\_vel}\\Velocity command};
+\node[topic] (status) at (4.5,-4.6) {Status topics\\distance, tracking, fall};
+
+\node[ai] (movenet) at (9.0,2.0) {TensorFlow MoveNet\\SinglePose Lightning\\TFLite INT8};
+\node[ai] (keypoints) at (9.0,0.6) {17 keypoints\\51-D vector};
+\node[ai] (motion) at (9.0,-0.8) {Skeleton\\motion gate};
+\node[ctrl] (tracking) at (9.0,-2.2) {Target tracking\\keypoint buffer};
+
+\node[ctrl] (distance) at (13.4,1.2) {Depth-based\\distance estimation};
+\node[ctrl] (control) at (13.4,-0.2) {2 m following\\PID controller};
+\node[ctrl] (safety) at (13.4,-1.6) {LiDAR safety\\arbitration};
+\node[ai] (fall) at (13.4,-3.0) {CNN + BiLSTM\\30-frame sequence};
+\node[alert] (alertlogic) at (13.4,-4.4) {Fall alert logic\\threshold + smoothing};
+
+\node[outputbox] (baseout) at (18.0,-1.6) {Base motion\\follow or recover};
+\node[alert] (localalert) at (18.0,-3.0) {Local alert\\buzzer, LED, voice};
+\node[alert] (lanalert) at (18.0,-4.4) {LAN alert\\UDP \texttt{FALL\_DETECTED}};
+
+% Inputs from ROS processes to topics.
+\draw[softarrow] (camera.east) -- ++(0.55,0) |- (rgb.west);
+\draw[softarrow] (camera.east) -- ++(0.55,0) |- (depth.west);
+\draw[softarrow] (lidar.east) -- ++(0.55,0) |- (scan.west);
+\draw[softarrow] (edge.east) -- ++(0.55,0) |- (status.west);
+
+% Main perception and control pipeline.
+\draw[arrow] (rgb.east) -- (movenet.west);
+\draw[arrow] (movenet.south) -- (keypoints.north);
+\draw[arrow] (keypoints.south) -- (motion.north);
+\draw[arrow] (motion.south) -- (tracking.north);
+\draw[arrow] (depth.east) -- ++(0.8,0) |- (distance.west);
+\draw[arrow] (tracking.east) -- ++(0.7,0) |- (distance.west);
+\draw[arrow] (tracking.east) -- ++(0.7,0) |- (control.west);
+\draw[arrow] (distance.south) -- (control.north);
+\draw[arrow] (control.south) -- (safety.north);
+\draw[arrow] (scan.east) -- ++(5.6,0) |- (safety.west);
+\draw[arrow] (safety.east) -- (baseout.west);
+
+% Fall detection and alerting path.
+\draw[arrow] (tracking.east) -- ++(0.7,0) |- (fall.west);
+\draw[arrow] (fall.south) -- (alertlogic.north);
+\draw[arrow] (alertlogic.east) -- (lanalert.west);
+\draw[arrow] (alertlogic.east) -- ++(0.8,0) |- (localalert.west);
+
+% Command topic feedback is drawn below the text-bearing nodes to avoid crossings.
+\draw[arrow] (safety.south) -- ++(0,-0.55) -| (cmd.east);
+\draw[softarrow] (cmd.west) -- ++(-0.65,0) |- (base.east);
+
+\node[group, fit=(roscore)(edge), label={[font=\bfseries]above:ROS Runtime Processes}] {};
+\node[group, fit=(rgb)(status), label={[font=\bfseries]above:ROS Topic Interface}] {};
+\node[group, fit=(movenet)(alertlogic)(distance)(safety), label={[font=\bfseries]above:EdgeAI Perception and Control Graph}] {};
+\node[group, fit=(baseout)(lanalert), label={[font=\bfseries]above:Robot Outputs}] {};
+\end{tikzpicture}}
+\caption{ROS-aware architecture of the proposed edge AI fall-detection and person-following robot. The redesigned layout separates launch processes, ROS topics, local AI modules, and robot outputs to avoid node overlap and text-obscuring arrows.}\label{fig:architecture}
+\end{figure*}
+
+\subsection{TensorFlow MoveNet Pose Estimation}
+
+The system directly uses TensorFlow MoveNet for human pose estimation. The selected model is the SinglePose Lightning variant in the INT8 TensorFlow Lite format. This version is appropriate for Raspberry Pi deployment because it is lightweight, fast, and designed for single-person pose estimation. The detector extracts 17 human body keypoints from each RGB frame. Each keypoint contains a normalized vertical coordinate, a normalized horizontal coordinate, and a confidence score.
+
+The output of one frame is represented as:
+\begin{equation}
+17~\textrm{keypoints} \times (y, x, c) = 51~\textrm{values}.
+\end{equation}
+These 51-dimensional keypoint vectors are used by both the following controller and the fall-detection classifier. MoveNet provides the spatial skeleton representation, while the CNN + BiLSTM classifier models the temporal evolution of the skeleton.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{assets/frame.jpg}
+\caption{Visualization of a falling pose using TensorFlow MoveNet keypoints.}\label{fig:movenet}
+\end{figure}
+
+Fig.~\ref{fig:movenet} demonstrates the intermediate representation used by the fall detector. Instead of feeding the RGB image directly into the sequence model, the system uses MoveNet to convert each frame into a compact skeleton representation.
+
+\subsection{Motion-Gated Target Tracking}
+
+The robot does not immediately follow every detected skeleton. A motion gate compares valid keypoints across consecutive frames and confirms that the skeleton is moving before enabling target following. This design reduces false target locking caused by static people, background-like skeleton predictions, or low-confidence detections.
+
+After motion validation, the tracking module keeps the selected person locked, estimates the target center in the image, and maintains a sliding buffer of recent keypoint frames. This buffer is also used as the temporal input source for fall detection.
+
+\subsection{RGB-D Distance Estimation and 2 m Following Control}
+
+The Astra Pro+ depth stream is used as the primary distance source. Depth values are sampled around the tracked person region and filtered to reduce invalid pixels and foreground/background noise. The target following distance is set to approximately 2 m.
+
+The control module combines two objectives: keeping the person near the horizontal center of the image and keeping the person near the desired distance from the robot. Angular velocity is generated from the image-center error, and linear velocity is generated from the distance error. Deadbands, integral limiting, near-distance retreat, and emergency retreat are used to reduce oscillation and improve operational safety.
+
+\subsection{LiDAR Safety Arbitration and Emergency Alerting}
+
+The A1 LiDAR provides an independent safety layer. The scan is divided into front, left, and right sectors. If the front sector contains an obstacle below the configured safety distance, the velocity command is replaced with a reverse-and-turn command. If a side sector is too close, unsafe turning toward that side is suppressed.
+
+The alert subsystem supports local and LAN-based channels. Local alerting includes the Rosmaster buzzer, LED indication, and optional speech output. Network alerting uses UDP broadcast or unicast messages. The fall event type is represented as \texttt{FALL\_DETECTED}.
+
+\section{Experimental Results}
+
+The fall-detection training design uses pose-sequence samples organized into fall and non-fall categories. Each sequence has shape $[T, 51]$, where $T$ is the temporal length and 51 corresponds to 17 keypoints with $(y, x, confidence)$.
+
+\subsection{Dataset and Model Comparison}
+
+The fall and non-fall clips are derived from the Le2i Fall Detection Dataset, also referred to here as the UR Fall Detection Dataset. The source dataset was collected by the University of Rouen, France, and contains RGB videos of falls and Activities of Daily Living (ADL) recorded in realistic indoor environments such as office and home-like scenes. Selected fall and non-fall video clips were processed by TensorFlow MoveNet SinglePose Lightning to obtain skeleton sequences. The final sequence-level dataset used for fall-model training contains 127 fall samples and 815 normal samples.
+
+\begin{table}[htbp]
+\caption{Dataset source and composition.}\label{tab:dataset-source}
+\centering
+\scriptsize
+\begin{tabular}{|p{0.28\linewidth}|p{0.58\linewidth}|}
+\hline
+\textbf{Item} & \textbf{Description}\\
+\hline
+Data source & Le2i Fall Detection Dataset / UR Fall Detection Dataset~\cite{le2i}\\
+\hline
+Original modality & RGB videos of falls and ADL in realistic indoor environments\\
+\hline
+Processed modality & MoveNet Lightning skeleton sequences\\
+\hline
+Sequence format & $[T,51]$, 17 keypoints $\times$ $(y,x,confidence)$\\
+\hline
+Final samples & 127 fall samples / 815 normal samples\\
+\hline
+Train/validation/test split & 75\% / 15\% / 10\%\\
+\hline
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:dataset-source} clarifies that the final classifier is trained on MoveNet-derived skeleton sequences rather than raw RGB frames. In addition, a frame-level annotation table was used during preprocessing. It contains 42,411 records from 70 video identifiers and includes scene/video identifiers, frame indices, frame-level labels, and person bounding-box coordinates before binary fall/non-fall sequence mapping.
+
+\begin{figure*}[htbp]
+\centering
+\begin{tabular}{ccc}
+\includegraphics[width=0.30\textwidth]{assets/stand.jpg} &
+\includegraphics[width=0.30\textwidth]{assets/walk.jpg} &
+\includegraphics[width=0.30\textwidth]{assets/fall.jpg}\\
+(a) Standing & (b) Walking & (c) Falling
+\end{tabular}
+\caption{Example visual samples representing standing, walking, and falling states.}\label{fig:samples}
+\end{figure*}
+
+Fig.~\ref{fig:samples} illustrates the visual difference between normal activities and fall states before skeleton extraction. These examples are used only for qualitative illustration; the classifier itself uses keypoint sequences.
+
+The experiment compares CNN + BiLSTM with CNN-only, LSTM-only, and Transformer baselines. Table~\ref{tab:model-comparison} shows that Transformer achieves the highest validation and test F1 scores, while CNN + BiLSTM is very close and remains the main deployment candidate because it combines strong temporal modeling with a straightforward export path.
+
+\begin{table*}[htbp]
+\caption{Fall-detection architecture comparison from the actual training results.}\label{tab:model-comparison}
+\centering
+\small
+\begin{tabular}{|l|r|c|c|c|c|}
+\hline
+\textbf{Model} & \textbf{Params} & \textbf{Size (MB)} & \textbf{Latency (ms)} & \textbf{Val F1} & \textbf{Test F1}\\
+\hline
+Transformer & 280,002 & 3.2574 & 3.7573 & 0.9511 & 0.8453\\
+\hline
+CNN + BiLSTM & 632,834 & 7.2724 & 3.3669 & 0.9417 & 0.8383\\
+\hline
+CNN-only & 26,754 & 0.3242 & 1.9341 & 0.8959 & 0.7608\\
+\hline
+LSTM-only & 613,826 & 7.0481 & 2.2664 & 0.8810 & 0.7477\\
+\hline
+\end{tabular}
+\end{table*}
+
+\begin{table}[htbp]
+\caption{Recommended fall-detection training hyperparameters.}\label{tab:hyperparams}
+\centering
+\scriptsize
+\begin{tabular}{|p{0.42\linewidth}|p{0.34\linewidth}|}
+\hline
+\textbf{Hyperparameter} & \textbf{Value}\\
+\hline
+\texttt{target\_len} & 30\\
+\hline
+\texttt{batch\_size} & 64\\
+\hline
+\texttt{lr} & $3\times10^{-3}$\\
+\hline
+\texttt{weight\_decay} & $1\times10^{-4}$\\
+\hline
+\texttt{label\_smooth} & 0.1\\
+\hline
+\texttt{patience} & 15\\
+\hline
+\texttt{seed} & 42\\
+\hline
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:hyperparams} lists the common training settings used to keep the model comparison controlled. Using a shared split and shared hyperparameter policy makes the reported F1 differences more meaningful.
+
+\subsection{Quantization Evaluation}
+
+The preferred deployment format is ONNX INT8 because the edge runtime uses ONNX Runtime on the Raspberry Pi CPU. PyTorch checkpoints are retained for training and debugging, while ONNX FP32, ONNX FP16, and TorchScript INT8 are evaluated for deployment comparison.
+
+\begin{table}[htbp]
+\caption{Model size comparison across export and quantization formats.}\label{tab:model-size}
+\centering
+\scriptsize
+\begin{tabular}{|p{0.38\linewidth}|c|p{0.30\linewidth}|}
+\hline
+\textbf{Model Format} & \textbf{Size (MB)} & \textbf{Artifact}\\
+\hline
+Source PTH & 7.2716 & PTH\\
+\hline
+ONNX FP32 & 2.4188 & ONNX\\
+\hline
+ONNX INT8 & 2.3755 & ONNX\\
+\hline
+ONNX FP16 & 1.2123 & ONNX\\
+\hline
+TorchScript dynamic INT8 & 0.7200 & PT\\
+\hline
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:model-size} shows that export and quantization substantially reduce the storage footprint. TorchScript dynamic INT8 produces the smallest artifact, while ONNX INT8 remains close to ONNX FP32 in size because dynamic quantization affects only part of the exported graph.
+
+\begin{table}[htbp]
+\caption{Compression ratio comparison.}\label{tab:compression}
+\centering
+\scriptsize
+\begin{tabular}{|p{0.58\linewidth}|c|}
+\hline
+\textbf{Comparison} & \textbf{Ratio}\\
+\hline
+PTH $\rightarrow$ ONNX INT8 & 3.0611\\
+\hline
+ONNX FP32 $\rightarrow$ ONNX INT8 & 1.0182\\
+\hline
+ONNX FP32 $\rightarrow$ ONNX FP16 & 1.9952\\
+\hline
+PTH $\rightarrow$ TorchScript INT8 & 10.0994\\
+\hline
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:compression} reports the relative size reduction. The largest compression is obtained by converting the original PyTorch checkpoint to TorchScript dynamic INT8, whereas ONNX FP32 to ONNX INT8 yields only a modest additional size reduction.
+
+\begin{table*}[htbp]
+\caption{Accuracy metrics under different runtimes and export formats.}\label{tab:quant-accuracy}
+\centering
+\small
+\begin{tabular}{|l|c|c|c|c|c|}
+\hline
+\textbf{Runtime} & \textbf{Acc.} & \textbf{Prec.} & \textbf{Rec.} & \textbf{F1} & \textbf{Samples}\\
+\hline
+PyTorch FP32 & 0.924731 & 0.692308 & 0.750000 & 0.720000 & 93\\
+\hline
+ONNX FP32 & 0.924731 & 0.692308 & 0.750000 & 0.720000 & 93\\
+\hline
+ONNX INT8 & 0.924731 & 0.692308 & 0.750000 & 0.720000 & 93\\
+\hline
+ONNX FP16 & 0.924731 & 0.692308 & 0.750000 & 0.720000 & 93\\
+\hline
+TorchScript dynamic INT8 & 0.924731 & 0.692308 & 0.750000 & 0.720000 & 93\\
+\hline
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:quant-accuracy} indicates that all evaluated export formats produce identical discrete classification metrics on the 93-sample test set. These metrics are computed from discrete predicted labels rather than raw probabilities; therefore, as long as the final \texttt{argmax} class remains unchanged for each test sample, the classification metrics remain the same.
+
+\begin{table}[htbp]
+\caption{Latency and output drift after export.}\label{tab:latency-drift}
+\centering
+\scriptsize
+\begin{tabular}{|p{0.50\linewidth}|c|}
+\hline
+\textbf{Metric} & \textbf{Value}\\
+\hline
+ONNX FP32 latency & 7.9177 ms\\
+\hline
+ONNX INT8 latency & 7.4452 ms\\
+\hline
+ONNX FP16 latency & 7.9357 ms\\
+\hline
+TorchScript dynamic INT8 latency & 105.9677 ms\\
+\hline
+Mean absolute probability difference & 0.00026986\\
+\hline
+Maximum absolute probability difference & 0.00089395\\
+\hline
+Prediction agreement & 0.984375\\
+\hline
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:latency-drift} shows that ONNX INT8 is slightly faster than ONNX FP32 and ONNX FP16 in this measurement, while TorchScript dynamic INT8 is much slower. The small probability drift indicates that quantization changes output probabilities only slightly and does not alter the final predicted classes on the test set.
+
+\subsection{ROS Deployment and Runtime Performance}
+
+The Raspberry Pi startup workflow uses five terminals: ROS master, mobile base, Astra Pro+ camera, A1 LiDAR, and the EdgeAI runtime.
+
+\begingroup
+\footnotesize
+\begin{verbatim}
+# Terminal 1: ROS master
+source /opt/ros/melodic/setup.bash
+roscore
+
+# Terminal 2: mobile base
+source /opt/ros/melodic/setup.bash
+export R2_WS=~/ROS/R2/yahboomcar_ws
+source $R2_WS/devel/setup.bash
+roslaunch yahboomcar_bringup bringup.launch
+
+# Terminal 3: Astra Pro+ camera
+source /opt/ros/melodic/setup.bash
+export R2_WS=~/ROS/R2/yahboomcar_ws
+source $R2_WS/devel/setup.bash
+roslaunch astra_camera astraproplus.launch
+
+# Terminal 4: A1 LiDAR
+roslaunch rplidar_ros rplidar.launch
+
+# Terminal 5: EdgeAI runtime
+source .venv/bin/activate
+python3 <EdgeAI runtime entry>
+\end{verbatim}
+\endgroup
+
+The main ROS topic dependencies are listed in Table~\ref{tab:topics}. The input topics provide RGB-D and LiDAR data, while the output topics expose motion commands, tracking status, estimated distance, and fall events.
+
+\begin{table}[htbp]
+\caption{Main ROS topic dependencies.}\label{tab:topics}
+\centering
+\scriptsize
+\begin{tabular}{|p{0.40\linewidth}|p{0.24\linewidth}|p{0.22\linewidth}|}
+\hline
+\textbf{Topic} & \textbf{Message Type} & \textbf{Role}\\
+\hline
+\texttt{/camera/rgb/image\_raw} & Image & RGB input\\
+\hline
+\texttt{/camera/depth/image\_raw} & Image & Depth input\\
+\hline
+\texttt{/scan} & LaserScan & LiDAR safety\\
+\hline
+\texttt{/cmd\_vel} & Twist & Velocity command\\
+\hline
+\texttt{/edge\_ai/tracking\_status} & String & Tracking state\\
+\hline
+\texttt{/edge\_ai/target\_distance} & Float32 & Target distance\\
+\hline
+\texttt{/edge\_ai/fall\_alert} & Bool & Fall event\\
+\hline
+\end{tabular}
+\end{table}
+
+Only the new runtime configuration, \texttt{inference\_stride=3}, is reported here. After changing the stride to 3, the stable-stage inference interval is mostly between 0.42 s and 0.59 s. After excluding the initial \texttt{interval=0.000s} record and an abnormal target-loss interval, the average stable-stage interval is approximately 0.49 s per inference, or about 2.0 inferences per second:
+\begin{equation}
+3~\textrm{frames} / (6.1\textrm{--}6.9~\textrm{FPS}) \approx 0.43\textrm{--}0.49~\textrm{s}.
+\end{equation}
+
+\begin{table}[htbp]
+\caption{Runtime performance under \texttt{inference\_stride=3}.}\label{tab:runtime}
+\centering
+\scriptsize
+\begin{tabular}{|p{0.34\linewidth}|p{0.24\linewidth}|p{0.28\linewidth}|}
+\hline
+\textbf{Metric} & \textbf{Observed Result} & \textbf{Interpretation}\\
+\hline
+Complete fall-detection time & Mostly 15--40 ms & Near-real-time local inference\\
+\hline
+Highest observed short spike & 59.42 ms total; 37.02 ms model latency & Transient CPU scheduling load\\
+\hline
+CPU usage & About 71\%--88\% & High but acceptable for staged testing\\
+\hline
+Raspberry Pi temperature & About 44.8--47.2 deg C & No thermal throttling observed\\
+\hline
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:runtime} indicates that the CNN + BiLSTM ONNX INT8 model is not the main bottleneck. The dominant runtime limitations are more likely associated with the end-to-end vision pipeline, pose continuity, target tracking stability, and recovery behavior.
+
+\section{Conclusion and Future Work}
+
+This paper describes a ROS-based edge AI robot for indoor assisted-care applications. The system integrates TensorFlow MoveNet SinglePose Lightning INT8 pose estimation, RGB-D 2 m person following, LiDAR safety arbitration, CNN + BiLSTM keypoint-sequence fall detection, and multi-channel emergency alerts. With \texttt{inference\_stride=3}, the system performs fall inference approximately every 0.49 s during stable tracking, and most complete fall-detection calls remain within 15 ms to 40 ms. CPU usage is relatively high but acceptable for demonstration, and the observed temperature remains within a safe range. The model comparison and quantization results show that CNN + BiLSTM provides strong sequence-modeling performance and that the exported ONNX and TorchScript formats preserve the same discrete test-set classification metrics. Future work should expand the dataset description with subject-level and scenario-level statistics, evaluate the robot in long-duration indoor trials, and measure system-level reliability metrics such as end-to-end alert delay, tracking loss rate, recovery time after target loss, and false alarm rate. In addition, future versions will include richer human-robot interaction functions and explore integration with large language models (LLMs), so that the robot can support more meaningful dialogue, task understanding, and assisted-care interaction beyond fall detection alone.
+
+\begin{thebibliography}{12}
+\bibitem{le2i}
+Le2i Fall Detection Dataset (UR Fall Dataset), Universit\'e de Bourgogne -- Le2i, CNRS. \url{http://www.le2i.cnrs.fr/Public/Databases-FR-.html}, last accessed 2026/06/06
+
+\bibitem{movenet}
+TensorFlow Hub: MoveNet: Ultra fast and accurate pose detection model. \url{https://www.tensorflow.org/hub/tutorials/movenet}, last accessed 2026/06/05
+
+\bibitem{fall_survey}
+Mubashir, M., Shao, L., Seed, L.: A survey on fall detection: Principles and approaches. Neurocomputing \textbf{100}, 144--152 (2013). \url{https://doi.org/10.1016/j.neucom.2011.09.037}
+
+\bibitem{cnn_bilstm_fall}
+Li, C., Liu, M., Yan, X., Teng, G.: Research on CNN-BiLSTM fall detection algorithm based on improved attention mechanism. Applied Sciences \textbf{12}(19), 9671 (2022). \url{https://doi.org/10.3390/app12199671}
+
+\bibitem{ros}
+Quigley, M., Conley, K., Gerkey, B., Faust, J., Foote, T., Leibs, J., Wheeler, R., Ng, A.Y.: ROS: an open-source Robot Operating System. In: ICRA Workshop on Open Source Software (2009)
+
+\bibitem{office_marathon}
+Marder-Eppstein, E., Berger, E., Foote, T., Gerkey, B., Konolige, K.: The Office Marathon: Robust navigation in an indoor office environment. In: IEEE International Conference on Robotics and Automation (ICRA) (2010). \url{https://doi.org/10.1109/ROBOT.2010.5509725}
+
+\bibitem{onnx}
+ONNX Runtime Documentation. \url{https://onnxruntime.ai/}, last accessed 2026/06/05
+
+\bibitem{bilstm}
+Schuster, M., Paliwal, K.K.: Bidirectional recurrent neural networks. IEEE Transactions on Signal Processing \textbf{45}(11), 2673--2681 (1997)
+\end{thebibliography}
+
+\end{document}
